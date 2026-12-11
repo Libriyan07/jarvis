@@ -19,6 +19,10 @@ from osso.config import load_env
 load_env()
 
 VOICE_PROFILE_PATH = os.getenv("VOICE_PROFILE_PATH", "").strip()
+# Tempo bicara edge-tts. Bisa diatur lewat OSSO_TTS_RATE di .env.
+TTS_RATE = os.getenv("OSSO_TTS_RATE", "").strip() or "+22%"
+# Tempo bicara pyttsx3 (kata per menit).
+PYTTSX3_RATE = 210
 
 _SPEAKING = threading.Event()
 
@@ -48,7 +52,7 @@ def _edge_tts_speak(text: str) -> bool:
         return False
     try:
         async def _run():
-            communicate = edge_tts.Communicate(text, voice="id-ID-GadisNeural")
+            communicate = edge_tts.Communicate(text, voice="id-ID-GadisNeural", rate=TTS_RATE)
             fd, path = tempfile.mkstemp(suffix=".mp3")
             os.close(fd)
             await communicate.save(path)
@@ -78,7 +82,7 @@ def _pyttsx3_speak(text: str) -> None:
             if "zira" in v.name.lower():
                 engine.setProperty("voice", v.id)
                 break
-        engine.setProperty("rate", 175)
+        engine.setProperty("rate", PYTTSX3_RATE)
         engine.setProperty("volume", 1.0)
         engine.say(text)
         engine.runAndWait()

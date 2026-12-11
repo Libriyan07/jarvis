@@ -10,8 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import atexit
+import ctypes
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -38,6 +41,7 @@ except Exception:
 
 SAMPLE_RATE = 16000
 CHUNK = 1280
+LOCK_FILE = ROOT / "logs" / "voice_edge.pid"
 WAKE_MODEL = ROOT / "training" / "hey_osso.onnx"
 VOICEPRINT = ROOT / "osso" / "models" / "ebo_voiceprint.npy"
 EMBED_MODEL = ROOT / "osso" / "models" / "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
@@ -46,6 +50,67 @@ INGEST_URL = f"http://{MINI_PC_IP}:8787/ingest"
 VOICE_LOCK_THRESHOLD = 0.25
 WAKE_THRESHOLD = float(os.getenv("OSSO_WAKE_THRESHOLD", "0.35"))
 MIC_GAIN = 3.0
+# Jeda setelah chime wake-word: beri waktu Ebo mulai bicara.
+SETTLE_TIMEOUT = 3.0
+# Batas maksimum satu perintah.
+MAX_CMD_SECONDS = 8.0
+# Level RMS untuk awal bicara dan untuk hening.
+SPEECH_LEVEL = 0.015
+SILENCE_LEVEL = 0.01
+# Polling balasan: Mini PC butuh ~2-3 detik untuk AI.
+POLL_TOTAL = 45.0
+POLL_REQUEST_TIMEOUT = 8.0
+POLL_INTERVAL = 0.3
+NO_REPLY_TEXT = "Maaf Ebo, balasan dari server belum siap. Coba lagi sebentar."
+# Hening setelah bicara sebelum perintah dianggap selesai.
+END_SILENCE = 0.75
+# Perintah lokal untuk berhenti mendengarkan.
+STOP_PHRASES = ("istirahat dulu", "matikan pendengaran")
+STOP_REPLY = "Siap Ebo, saya istirahat dulu."
+
+
+def _pid_alive(pid: int) -> bool:
+    """True jika PID masih hidup (Windows)."""
+    if pid <= 0:
+        return False
+    try:
+        PROCESS_QUERY_INFORMATION = 0x0400
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _release_lock() -> None:
+    try:
+        if LOCK_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            LOCK_FILE.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def _acquire_lock() -> bool:
+    """Cegah dua proses voice_edge_client berjalan bersamaan."""
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing = int(LOCK_FILE.read_text(encoding="utf-8").strip())
+        if existing != os.getpid() and _pid_alive(existing):
+            print(f"[edge] sudah berjalan (PID {existing}). Proses ganda dibatalkan.")
+            return False
+    except (OSError, ValueError):
+        pass
+    LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    atexit.register(_release_lock)
+    return True
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -86,14 +151,31 @@ def _embed(extractor, audio: np.ndarray) -> np.ndarray:
 
 
 def _transcribe(model, audio: np.ndarray) -> str:
-    segments, _ = model.transcribe(
-        audio,
-        language="id",
-        beam_size=1,
-        vad_filter=True,
-        condition_on_previous_text=False,
-    )
-    return " ".join(s.text.strip() for s in segments).strip()
+    """Transkripsi dengan VAD; kalau kosong coba lagi tanpa VAD."""
+    def _run(vad: bool) -> str:
+        segments, _ = model.transcribe(
+            audio,
+            language="id",
+            beam_size=1,
+            vad_filter=vad,
+            condition_on_previous_text=False,
+            initial_prompt="Perintah bahasa Indonesia untuk Osso.",
+        )
+        return " ".join(s.text.strip() for s in segments).strip()
+
+    try:
+        text = _run(True)
+    except Exception as exc:
+        print(f"[stt] error (vad): {exc}")
+        text = ""
+    if text:
+        return text
+    print("[stt] hasil kosong dengan VAD, coba tanpa VAD...")
+    try:
+        return _run(False)
+    except Exception as exc:
+        print(f"[stt] error (tanpa vad): {exc}")
+        return ""
 
 
 def _chime(freq: float, dur: float, count: int = 1) -> None:
@@ -172,7 +254,7 @@ def _post_text(text: str, score: float, dry_run: bool) -> tuple[bool, str]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             body = resp.read().decode('utf-8', errors='replace')
             print(f"[ingest] {resp.status} {body}")
             event_id = ""
@@ -182,26 +264,47 @@ def _post_text(text: str, score: float, dry_run: bool) -> tuple[bool, str]:
             except json.JSONDecodeError:
                 pass
             return resp.status == 200, event_id
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        print(f"[ingest] HTTP {exc.code} dari {INGEST_URL}: {detail}")
+        return False, ""
+    except urllib.error.URLError as exc:
+        print(f"[ingest] koneksi ke {INGEST_URL} gagal: {exc.reason}")
+        return False, ""
     except Exception as exc:
         print(f"[ingest] gagal: {exc}")
         return False, ""
 
 
 def _poll_voice_reply(event_id: str) -> str:
-    """Poll GET /voice_reply until ready or timeout. Return reply text or empty."""
+    """Poll GET /voice_reply sampai siap, atau berhenti setelah POLL_TOTAL detik."""
     token = os.getenv("CORTEX_INGEST_TOKEN", "")
     url = f"http://{MINI_PC_IP}:8787/voice_reply?event_id={event_id}"
-    deadline = time.time() + 15.0
+    start = time.time()
+    deadline = start + POLL_TOTAL
+    next_report = 5.0
     while time.time() < deadline:
         try:
             req = urllib.request.Request(url, headers={"X-Ingest-Token": token}, method="GET")
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            with urllib.request.urlopen(req, timeout=POLL_REQUEST_TIMEOUT) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("ready") and data.get("reply"):
+                print(
+                    f"[voice_reply] siap setelah {time.time() - start:.1f} detik "
+                    f"(route {data.get('ai_route', '?')})"
+                )
                 return str(data.get("reply"))
-        except Exception:
-            pass
-        time.sleep(0.5)
+        except urllib.error.HTTPError as exc:
+            print(f"[voice_reply] HTTP {exc.code} untuk event {event_id}")
+            return ""
+        except Exception as exc:
+            print(f"[voice_reply] belum siap: {exc}")
+        waited = time.time() - start
+        if waited >= next_report:
+            print(f"[voice_reply] masih menunggu balasan ({waited:.0f} detik)...")
+            next_report += 5.0
+        time.sleep(POLL_INTERVAL)
+    print(f"[voice_reply] timeout {POLL_TOTAL:.0f} detik tanpa balasan untuk event {event_id}")
     return ""
 
 
@@ -209,9 +312,12 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
     print("[edge] siaga. Ucapkan 'Hey Osso'.")
     audio_chunks: list[np.ndarray] = []
     recorded = False
+    heard = False
     silence_run = 0
-    silence_needed = int(1.3 / (CHUNK / SAMPLE_RATE))
-    min_chunks = int(1.5 * SAMPLE_RATE / CHUNK)
+    chunk_seconds = CHUNK / SAMPLE_RATE
+    silence_needed = int(END_SILENCE / chunk_seconds)
+    settle_chunks = int(SETTLE_TIMEOUT / chunk_seconds)
+    max_chunks_total = int(MAX_CMD_SECONDS / chunk_seconds)
 
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
         while True:
@@ -228,24 +334,39 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
                     _chime(880, 0.12)
                     wake.reset()
                     recorded = True
+                    heard = False
                     audio_chunks = []
                     silence_run = 0
                 continue
 
-            # recording command
+            # recording command: tunggu bicara mulai, lalu rekam sampai hening
             audio_chunks.append(raw.copy())
             level = float(np.sqrt(np.mean(raw ** 2)))
-            if level < 0.01:
+
+            if not heard:
+                if level >= SPEECH_LEVEL:
+                    heard = True
+                    silence_run = 0
+                    print("[edge] perintah mulai terekam...")
+                elif len(audio_chunks) >= settle_chunks:
+                    recorded = False
+                    print(f"[edge] tidak ada perintah dalam {SETTLE_TIMEOUT:.0f} detik, kembali siaga.")
+                    _chime(300, 0.2)
+                    if args.once:
+                        return
+                continue
+
+            if level < SILENCE_LEVEL:
                 silence_run += 1
             else:
                 silence_run = 0
-            enough = len(audio_chunks) >= min_chunks
-            if not (enough and (silence_run >= silence_needed or len(audio_chunks) >= int(6.0 * SAMPLE_RATE / CHUNK))):
+            if not (silence_run >= silence_needed or len(audio_chunks) >= max_chunks_total):
                 continue
 
             recorded = False
-            audio = np.concatenate(audio_chunks).astype(np.float32)
-            if audio.size < SAMPLE_RATE * 1.5:
+            audio = _trim_silence(np.concatenate(audio_chunks).astype(np.float32))
+            print(f"[edge] audio perintah {audio.size / SAMPLE_RATE:.1f} detik")
+            if audio.size < int(0.5 * SAMPLE_RATE):
                 print("[edge] audio terlalu pendek, diabaikan.")
                 if args.once:
                     return
@@ -271,6 +392,19 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
                     return
                 continue
             print(f"[stt] {text}")
+
+            # Perintah lokal: istirahat/berhenti mendengarkan.
+            lowered = text.lower()
+            if any(phrase in lowered for phrase in STOP_PHRASES):
+                print("[edge] perintah berhenti diterima.")
+                _pause_mic(mic)
+                try:
+                    tts_speak_blocking(STOP_REPLY)
+                finally:
+                    _chime(880, 0.12, count=2)
+                print("[edge] keluar dengan bersih (exit 0).")
+                raise SystemExit(0)
+
             ok, event_id = _post_text(text, v_score, args.dry_run)
             if not ok:
                 _chime(300, 0.2)
@@ -280,7 +414,11 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
 
             _chime(880, 0.12, count=2)
             if not args.dry_run and event_id:
+                print(f"[voice_reply] menunggu balasan untuk event {event_id}...")
                 reply = _poll_voice_reply(event_id)
+                if not reply:
+                    # Beri tahu Ebo supaya tidak menunggu dalam diam.
+                    reply = NO_REPLY_TEXT
                 if reply:
                     print(f"[reply] {reply}")
                     # Jeda mic selama TTS: suara Osso tidak boleh memicu
@@ -309,6 +447,9 @@ def main() -> None:
         raise SystemExit(f"Voiceprint belum ada. Jalankan: python -m osso.enroll_ebo_voice")
     if not EMBED_MODEL.exists():
         raise SystemExit(f"Model embedding tidak ditemukan: {EMBED_MODEL}")
+
+    if not _acquire_lock():
+        raise SystemExit(0)
 
     import openwakeword
     from openwakeword.model import Model as WakeModel
