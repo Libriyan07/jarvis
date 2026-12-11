@@ -12,6 +12,7 @@ import json
 import os
 import atexit
 import ctypes
+import re
 import threading
 import time
 import urllib.error
@@ -67,6 +68,14 @@ END_SILENCE = 0.75
 # Perintah lokal untuk berhenti mendengarkan.
 STOP_PHRASES = ("istirahat dulu", "matikan pendengaran")
 STOP_REPLY = "Siap Ebo, saya istirahat dulu."
+
+# Prompt STT. Jangan memuat frasa perintah berhenti: Whisper bisa
+# memantulkannya ke transkrip dan Osso lalu keluar sendiri.
+STT_PROMPT = (
+    "Perintah suara untuk Osso: cek status CCTV, status kamera, "
+    "laporan hari ini, cuaca, mode lokal."
+)
+STT_PROMPT_WORDS = frozenset(re.findall(r"[a-z]+", STT_PROMPT.lower()))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -150,33 +159,71 @@ def _embed(extractor, audio: np.ndarray) -> np.ndarray:
     return vec
 
 
+def _looks_latin(text: str) -> bool:
+    """Tolak hasil deteksi bahasa yang meleset (misal aksara Hindi)."""
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    non_ascii = [ch for ch in letters if ord(ch) > 127]
+    return len(non_ascii) <= max(1, len(letters) // 10)
+
+
+def _is_prompt_leak(text: str) -> bool:
+    """True bila transkrip panjang tapi isinya hampir semua kata prompt STT."""
+    words = re.findall(r"[a-z]+", text.lower())
+    if len(words) < 7:
+        return False
+    hit = sum(1 for w in words if w in STT_PROMPT_WORDS)
+    return hit / len(words) >= 0.6
+
+
+def _is_stop_command(text: str) -> bool:
+    """Perintah berhenti harus kalimat pendek, bukan potongan kalimat panjang."""
+    words = re.findall(r"[a-z]+", text.lower())
+    if not words or len(words) > 6:
+        return False
+    joined = " ".join(words)
+    return any(phrase in joined for phrase in STOP_PHRASES)
+
+
 def _transcribe(model, audio: np.ndarray) -> str:
-    """Transkripsi dengan VAD; kalau kosong coba lagi tanpa VAD."""
-    def _run(vad: bool) -> str:
-        # Tanpa language="id": Ebo kadang mencampur Indonesia dan Inggris
-        # (misal "check CCTV"), deteksi bahasa otomatis lebih aman.
+    """Transkripsi: deteksi bahasa otomatis, lalu paksa Indonesia bila aneh."""
+    def _run(vad: bool, lang: str | None, use_prompt: bool) -> str:
         segments, _ = model.transcribe(
             audio,
+            language=lang,
             beam_size=1,
             vad_filter=vad,
             condition_on_previous_text=False,
-            initial_prompt="Perintah suara untuk Osso: cek status CCTV, status kamera, laporan hari ini, istirahat dulu.",
+            initial_prompt=STT_PROMPT if use_prompt else None,
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
-    try:
-        text = _run(True)
-    except Exception as exc:
-        print(f"[stt] error (vad): {exc}")
-        text = ""
-    if text:
-        return text
-    print("[stt] hasil kosong dengan VAD, coba tanpa VAD...")
-    try:
-        return _run(False)
-    except Exception as exc:
-        print(f"[stt] error (tanpa vad): {exc}")
-        return ""
+    # Coba deteksi otomatis dulu (Ebo campur Indonesia-Inggris),
+    # lalu paksa Bahasa Indonesia kalau hasilnya bukan huruf Latin.
+    # Tanpa prompt dipakai sebagai cadangan bila prompt terpantul.
+    attempts = (
+        (True, None, True),
+        (False, None, True),
+        (True, None, False),
+        (False, None, False),
+        (True, "id", False),
+        (False, "id", False),
+    )
+    for vad, lang, use_prompt in attempts:
+        try:
+            text = _run(vad, lang, use_prompt)
+        except Exception as exc:
+            print(f"[stt] error (vad={vad}, lang={lang}): {exc}")
+            continue
+        if text and _is_prompt_leak(text):
+            print(f"[stt] pantulan prompt, diulang tanpa prompt: {text[:50]}")
+            continue
+        if text and _looks_latin(text):
+            return text
+        if text:
+            print(f"[stt] hasil meleset, diulang: {text[:50]}")
+    return ""
 
 
 def _chime(freq: float, dur: float, count: int = 1) -> None:
@@ -402,8 +449,7 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
             print(f"[stt] {text}")
 
             # Perintah lokal: istirahat/berhenti mendengarkan.
-            lowered = text.lower()
-            if any(phrase in lowered for phrase in STOP_PHRASES):
+            if _is_stop_command(text):
                 print("[edge] perintah berhenti diterima.")
                 _pause_mic(mic)
                 try:
