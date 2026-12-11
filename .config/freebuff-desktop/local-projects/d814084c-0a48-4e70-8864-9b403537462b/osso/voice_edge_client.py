@@ -47,7 +47,7 @@ VOICEPRINT = ROOT / "osso" / "models" / "ebo_voiceprint.npy"
 EMBED_MODEL = ROOT / "osso" / "models" / "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 MINI_PC_IP = os.getenv("MINI_PC_TAILSCALE_IP", "100.108.104.80")
 INGEST_URL = f"http://{MINI_PC_IP}:8787/ingest"
-VOICE_LOCK_THRESHOLD = 0.25
+VOICE_LOCK_THRESHOLD = float(os.getenv("OSSO_VOICE_LOCK_THRESHOLD", "0.25"))
 WAKE_THRESHOLD = float(os.getenv("OSSO_WAKE_THRESHOLD", "0.35"))
 MIC_GAIN = 3.0
 # Jeda setelah chime wake-word: beri waktu Ebo mulai bicara.
@@ -315,10 +315,13 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
     recorded = False
     heard = False
     silence_run = 0
+    voiced = 0
     chunk_seconds = CHUNK / SAMPLE_RATE
     silence_needed = int(END_SILENCE / chunk_seconds)
     settle_chunks = int(SETTLE_TIMEOUT / chunk_seconds)
     max_chunks_total = int(MAX_CMD_SECONDS / chunk_seconds)
+    # Suara harus cukup panjang sebelum hening boleh mengakhiri rekaman.
+    min_voiced = int(0.8 / chunk_seconds)
 
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
         while True:
@@ -336,6 +339,7 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
                     wake.reset()
                     recorded = True
                     heard = False
+                    voiced = 0
                     audio_chunks = []
                     silence_run = 0
                 continue
@@ -361,14 +365,17 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
                 silence_run += 1
             else:
                 silence_run = 0
-            if not (silence_run >= silence_needed or len(audio_chunks) >= max_chunks_total):
+                voiced += 1
+            end_by_silence = silence_run >= silence_needed and voiced >= min_voiced
+            if not (end_by_silence or len(audio_chunks) >= max_chunks_total):
                 continue
 
             recorded = False
             audio = _trim_silence(np.concatenate(audio_chunks).astype(np.float32))
             print(f"[edge] audio perintah {audio.size / SAMPLE_RATE:.1f} detik")
-            if audio.size < int(0.5 * SAMPLE_RATE):
+            if audio.size < int(0.8 * SAMPLE_RATE):
                 print("[edge] audio terlalu pendek, diabaikan.")
+                _chime(300, 0.2)
                 if args.once:
                     return
                 continue
