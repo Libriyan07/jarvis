@@ -369,10 +369,28 @@ def _run_loop(args, wake, extractor, profile, stt) -> None:
     max_chunks_total = int(MAX_CMD_SECONDS / chunk_seconds)
     # Suara harus cukup panjang sebelum hening boleh mengakhiri rekaman.
     min_voiced = int(0.8 / chunk_seconds)
+    # Windows/WASAPI kadang berhenti mengirim audio (semua sampel nol).
+    # Bila terjadi 5 detik, aliran mic dimulai ulang.
+    stall_limit = max(int(5.0 / chunk_seconds), 1)
+    zero_run = 0
 
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
         while True:
             block, _ = mic.read(CHUNK)
+            if int(np.max(np.abs(block))) == 0:
+                zero_run += 1
+            else:
+                zero_run = 0
+            if zero_run >= stall_limit:
+                print("[edge] mikrofon hening total, mulai ulang aliran mic...")
+                zero_run = 0
+                recorded = False
+                audio_chunks = []
+                wake.reset()
+                _pause_mic(mic)
+                time.sleep(0.3)
+                _resume_mic(mic, 0.3)
+                continue
             block = block.reshape(-1).astype(np.int32)
             gained = np.clip(block * 6, -32768, 32767).astype(np.int16)
             raw = block.astype(np.float32) / 32768.0
@@ -509,6 +527,12 @@ def main() -> None:
     from openwakeword.model import Model as WakeModel
     from faster_whisper import WhisperModel
     import sherpa_onnx
+
+    try:
+        print(f"[edge] mic: {sd.query_devices(kind='input')['name']}")
+        print(f"[edge] speaker: {sd.query_devices(kind='output')['name']}")
+    except Exception as exc:
+        print(f"[edge] perangkat audio tidak terbaca: {exc}")
 
     print("[edge] memuat wake word...")
     wake = WakeModel(wakeword_models=[str(WAKE_MODEL)], inference_framework="onnx")
