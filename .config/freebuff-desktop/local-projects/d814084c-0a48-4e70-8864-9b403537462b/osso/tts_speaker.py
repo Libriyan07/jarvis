@@ -32,16 +32,71 @@ def is_speaking() -> bool:
     return _SPEAKING.is_set()
 
 
-def _play_ffplay(path: str) -> None:
+def _play_ffplay(path: str) -> bool:
     try:
-        subprocess.run(
+        r = subprocess.run(
             ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        return r.returncode == 0
     except Exception:
-        pass
+        return False
+
+
+def _play_winsound(path: str) -> bool:
+    """Putar lewat perangkat bawaan Windows (winmm). MP3 diubah dulu ke WAV.
+
+    ffplay memakai SDL dan di laptop ini kadang memutar tanpa suara
+    (audio clock tidak maju). winmm selalu ikut perangkat bawaan Windows.
+    """
+    try:
+        import winsound
+    except Exception:
+        return False
+
+    wav = path
+    temp = False
+    if not path.lower().endswith(".wav"):
+        wav = path + ".wav"
+        temp = True
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", path, wav],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except Exception:
+            return False
+        if r.returncode != 0 or not os.path.exists(wav):
+            return False
+
+    try:
+        winsound.PlaySound(wav, winsound.SND_FILENAME)
+        return True
+    except Exception:
+        return False
+    finally:
+        if temp:
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
+
+
+def _play(path: str) -> bool:
+    """Coba winmm dulu, lalu ffplay."""
+    if _play_winsound(path):
+        print("[tts] putar lewat winmm")
+        return True
+    print("[tts] winmm gagal, coba ffplay")
+    if _play_ffplay(path):
+        print("[tts] putar lewat ffplay")
+        return True
+    print("[tts] kedua pemutar gagal")
+    return False
 
 
 def _edge_tts_speak(text: str) -> bool:
@@ -59,7 +114,7 @@ def _edge_tts_speak(text: str) -> bool:
             return path
 
         path = asyncio.run(_run())
-        _play_ffplay(path)
+        _play(path)
         try:
             os.remove(path)
         except OSError:
@@ -86,6 +141,7 @@ def _pyttsx3_speak(text: str) -> None:
         engine.setProperty("volume", 1.0)
         engine.say(text)
         engine.runAndWait()
+        engine.stop()
     except Exception:
         print("[tts] pyttsx3 failed")
 
