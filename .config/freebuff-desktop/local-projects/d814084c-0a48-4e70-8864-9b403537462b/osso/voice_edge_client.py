@@ -23,6 +23,15 @@ except Exception:
 
 load_env()
 
+try:
+    from .tts_speaker import speak as tts_speak
+except Exception:
+    try:
+        from osso.tts_speaker import speak as tts_speak
+    except Exception:
+        def tts_speak(_text):
+            pass
+
 SAMPLE_RATE = 16000
 CHUNK = 1280
 WAKE_MODEL = ROOT / "training" / "hey_osso.onnx"
@@ -109,7 +118,7 @@ def _chime(freq: float, dur: float, count: int = 1) -> None:
         pass
 
 
-def _post_text(text: str, score: float, dry_run: bool) -> bool:
+def _post_text(text: str, score: float, dry_run: bool) -> tuple[bool, str]:
     payload = {
         "event": "voice_command",
         "source": "laptop-hype-edge",
@@ -120,7 +129,7 @@ def _post_text(text: str, score: float, dry_run: bool) -> bool:
     }
     if dry_run:
         print(f"[dry-run] payload: {json.dumps(payload, ensure_ascii=False)}")
-        return True
+        return True, ""
     token = os.getenv("CORTEX_INGEST_TOKEN", "")
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -136,10 +145,34 @@ def _post_text(text: str, score: float, dry_run: bool) -> bool:
         with urllib.request.urlopen(req, timeout=3) as resp:
             body = resp.read().decode('utf-8', errors='replace')
             print(f"[ingest] {resp.status} {body}")
-            return resp.status == 200
+            event_id = ""
+            try:
+                data = json.loads(body)
+                event_id = data.get("event_id", "")
+            except json.JSONDecodeError:
+                pass
+            return resp.status == 200, event_id
     except Exception as exc:
         print(f"[ingest] gagal: {exc}")
-        return False
+        return False, ""
+
+
+def _poll_voice_reply(event_id: str) -> str:
+    """Poll GET /voice_reply until ready or timeout. Return reply text or empty."""
+    token = os.getenv("CORTEX_INGEST_TOKEN", "")
+    url = f"http://{MINI_PC_IP}:8787/voice_reply?event_id={event_id}"
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(url, headers={"X-Ingest-Token": token}, method="GET")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ready") and data.get("reply"):
+                return str(data.get("reply"))
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return ""
 
 
 def main() -> None:
@@ -237,9 +270,14 @@ def main() -> None:
                         done = True
                     continue
                 print(f"[stt] {text}")
-                ok = _post_text(text, v_score, args.dry_run)
+                ok, event_id = _post_text(text, v_score, args.dry_run)
                 if ok:
                     _chime(880, 0.12, count=2)
+                    if not args.dry_run and event_id:
+                        reply = _poll_voice_reply(event_id)
+                        if reply:
+                            print(f"[reply] {reply}")
+                            tts_speak(reply)
                 else:
                     _chime(300, 0.2)
                 if args.once:
