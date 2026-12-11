@@ -3,17 +3,29 @@
 Primary: edge-tts (id-ID-GadisNeural) when online, played via ffplay.
 Fallback: pyttsx3 (Windows SAPI5) offline.
 VOICE_PROFILE_PATH in .env is reserved for future Paula voice cloning (empty for now).
+
+speak()      -> non-blocking (background thread)
+speak_blocking() -> returns when playback is finished (used to pause the mic)
+is_speaking()    -> True while audio is still playing
 """
 import os
 import subprocess
 import tempfile
 import threading
+import time
 
 from osso.config import load_env
 
 load_env()
 
 VOICE_PROFILE_PATH = os.getenv("VOICE_PROFILE_PATH", "").strip()
+
+_SPEAKING = threading.Event()
+
+
+def is_speaking() -> bool:
+    """True while TTS audio is playing."""
+    return _SPEAKING.is_set()
 
 
 def _play_ffplay(path: str) -> None:
@@ -85,14 +97,40 @@ def _speak_blocking(text: str) -> None:
     _pyttsx3_speak(text)
 
 
+def speak_blocking(text: str, timeout: float = 60.0) -> None:
+    """Speak and return when the playback has finished (or on timeout)."""
+    _SPEAKING.set()
+    try:
+        t = threading.Thread(target=_speak_blocking, args=(text,), daemon=True)
+        t.start()
+        t.join(timeout)
+        # Small tail so room echo dies down before the mic resumes.
+        time.sleep(0.15)
+    finally:
+        _SPEAKING.clear()
+
+
+def wait_done(timeout: float = 60.0) -> None:
+    """Wait until any TTS playback started by speak() has finished."""
+    deadline = time.time() + timeout
+    while _SPEAKING.is_set() and time.time() < deadline:
+        time.sleep(0.05)
+
+
 def speak(text: str) -> None:
     """Speak text in a background thread (non-blocking for caller)."""
-    t = threading.Thread(target=_speak_blocking, args=(text,), daemon=True)
-    t.start()
+    _SPEAKING.set()
+
+    def _worker() -> None:
+        try:
+            _speak_blocking(text)
+        finally:
+            _SPEAKING.clear()
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 if __name__ == "__main__":
     speak("Sistem suara Osso di Laptop HYPE siap digunakan, Ebo.")
     # Keep process alive until speech finishes.
-    import time
-    time.sleep(8)
+    wait_done(30)

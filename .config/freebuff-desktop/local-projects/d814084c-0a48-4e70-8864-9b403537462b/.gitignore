@@ -1,0 +1,23 @@
+# Rahasia
+.env
+
+# Data & cache
+data/
+
+# Suara pribadi Ebo (jangan di-commit)
+osso/models/ebo_voiceprint.npy
+**/ebo_voiceprint.npy
+
+# Latihan model wake word (data besar; model .onnx tetap disimpan)
+training/*_model/
+training/*.npy
+training/clips/
+training/piper-sample-generator/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS
+Thumbs.db
+.DS_Store

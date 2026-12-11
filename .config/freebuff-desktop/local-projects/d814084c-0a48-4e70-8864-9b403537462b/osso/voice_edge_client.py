@@ -1,6 +1,7 @@
 """Edge voice client Laptop HYPE: Mic -> Hey Osso -> voice-lock -> STT -> Mini PC.
 
 Jalankan: python -m osso.voice_edge_client [--dry-run] [--once]
+Tanpa --once: mode siaga berkelanjutan (dengar -> jawab TTS -> dengar lagi).
 Hanya mengirim teks terverifikasi; tidak membuka port inbound.
 """
 
@@ -24,12 +25,15 @@ except Exception:
 load_env()
 
 try:
-    from .tts_speaker import speak as tts_speak
+    from .tts_speaker import speak as tts_speak, speak_blocking as tts_speak_blocking
 except Exception:
     try:
-        from osso.tts_speaker import speak as tts_speak
+        from osso.tts_speaker import speak as tts_speak, speak_blocking as tts_speak_blocking
     except Exception:
         def tts_speak(_text):
+            pass
+
+        def tts_speak_blocking(_text):
             pass
 
 SAMPLE_RATE = 16000
@@ -40,6 +44,7 @@ EMBED_MODEL = ROOT / "osso" / "models" / "3dspeaker_speech_eres2net_base_sv_zh-c
 MINI_PC_IP = os.getenv("MINI_PC_TAILSCALE_IP", "100.108.104.80")
 INGEST_URL = f"http://{MINI_PC_IP}:8787/ingest"
 VOICE_LOCK_THRESHOLD = 0.25
+WAKE_THRESHOLD = float(os.getenv("OSSO_WAKE_THRESHOLD", "0.35"))
 MIC_GAIN = 3.0
 
 
@@ -118,6 +123,31 @@ def _chime(freq: float, dur: float, count: int = 1) -> None:
         pass
 
 
+def _pause_mic(mic) -> None:
+    """Hentikan input mic selama TTS berbicara (cegah self-trigger)."""
+    try:
+        mic.stop()
+    except Exception:
+        pass
+
+
+def _resume_mic(mic, seconds: float = 0.6) -> None:
+    """Nyalakan mic lagi lalu buang sisa audio (gema speaker)."""
+    try:
+        mic.start()
+    except Exception:
+        pass
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            if hasattr(mic, "read_available") and mic.read_available > 0:
+                mic.read(mic.read_available)
+            else:
+                time.sleep(0.02)
+        except Exception:
+            break
+
+
 def _post_text(text: str, score: float, dry_run: bool) -> tuple[bool, str]:
     payload = {
         "event": "voice_command",
@@ -175,6 +205,98 @@ def _poll_voice_reply(event_id: str) -> str:
     return ""
 
 
+def _run_loop(args, wake, extractor, profile, stt) -> None:
+    print("[edge] siaga. Ucapkan 'Hey Osso'.")
+    audio_chunks: list[np.ndarray] = []
+    recorded = False
+    silence_run = 0
+    silence_needed = int(1.3 / (CHUNK / SAMPLE_RATE))
+    min_chunks = int(1.5 * SAMPLE_RATE / CHUNK)
+
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
+        while True:
+            block, _ = mic.read(CHUNK)
+            block = block.reshape(-1).astype(np.int32)
+            gained = np.clip(block * 6, -32768, 32767).astype(np.int16)
+            raw = block.astype(np.float32) / 32768.0
+
+            if not recorded:
+                scores = wake.predict(gained)
+                score = max(scores.values()) if scores else 0.0
+                if score >= WAKE_THRESHOLD:
+                    print(f"[wake] terdeteksi (skor {score:.2f})")
+                    _chime(880, 0.12)
+                    wake.reset()
+                    recorded = True
+                    audio_chunks = []
+                    silence_run = 0
+                continue
+
+            # recording command
+            audio_chunks.append(raw.copy())
+            level = float(np.sqrt(np.mean(raw ** 2)))
+            if level < 0.01:
+                silence_run += 1
+            else:
+                silence_run = 0
+            enough = len(audio_chunks) >= min_chunks
+            if not (enough and (silence_run >= silence_needed or len(audio_chunks) >= int(6.0 * SAMPLE_RATE / CHUNK))):
+                continue
+
+            recorded = False
+            audio = np.concatenate(audio_chunks).astype(np.float32)
+            if audio.size < SAMPLE_RATE * 1.5:
+                print("[edge] audio terlalu pendek, diabaikan.")
+                if args.once:
+                    return
+                continue
+
+            # voice lock (embedding pada audio yang sudah dipangkas heningnya)
+            vec = _embed(extractor, audio)
+            v_score = _cosine(vec, profile)
+            print(f"[voice-lock] skor {v_score:.3f}")
+            if v_score < VOICE_LOCK_THRESHOLD:
+                print("[voice-lock] suara tidak cocok, diabaikan.")
+                _chime(300, 0.2)
+                if args.once:
+                    return
+                continue
+
+            # STT
+            text = _transcribe(stt, audio)
+            if not text:
+                print("[stt] tidak ada teks.")
+                _chime(300, 0.2)
+                if args.once:
+                    return
+                continue
+            print(f"[stt] {text}")
+            ok, event_id = _post_text(text, v_score, args.dry_run)
+            if not ok:
+                _chime(300, 0.2)
+                if args.once:
+                    return
+                continue
+
+            _chime(880, 0.12, count=2)
+            if not args.dry_run and event_id:
+                reply = _poll_voice_reply(event_id)
+                if reply:
+                    print(f"[reply] {reply}")
+                    # Jeda mic selama TTS: suara Osso tidak boleh memicu
+                    # wake-word "Hey Osso" sendiri (pencegah gema).
+                    _pause_mic(mic)
+                    try:
+                        tts_speak_blocking(reply)
+                    finally:
+                        _resume_mic(mic)
+                    wake.reset()
+                    audio_chunks = []
+                    print("[edge] siaga lagi. Ucapkan 'Hey Osso'.")
+            if args.once:
+                return
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -206,82 +328,17 @@ def main() -> None:
     print("[edge] memuat STT...")
     stt = WhisperModel("small", device="cpu", compute_type="int8")
 
-    print("[edge] siaga. Ucapkan 'Hey Osso'.")
-    audio_chunks: list[np.ndarray] = []
-    recording = False
-    silence_run = 0
-    silence_needed = int(1.3 / (CHUNK / SAMPLE_RATE))
-    min_chunks = int(1.5 * SAMPLE_RATE / CHUNK)
-    done = False
-
-    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=CHUNK) as mic:
-        while not done:
-            block, _ = mic.read(CHUNK)
-            block = block.reshape(-1).astype(np.int32)
-            gained = np.clip(block * 6, -32768, 32767).astype(np.int16)
-            raw = block.astype(np.float32) / 32768.0
-
-            if not recording:
-                scores = wake.predict(gained)
-                score = max(scores.values()) if scores else 0.0
-                if score >= 0.5:
-                    print(f"[wake] terdeteksi (skor {score:.2f})")
-                    _chime(880, 0.12)
-                    wake.reset()
-                    recording = True
-                    audio_chunks = []
-                    silence_run = 0
-                continue
-
-            # recording command
-            audio_chunks.append(raw.copy())
-            level = float(np.sqrt(np.mean(raw ** 2)))
-            if level < 0.01:
-                silence_run += 1
-            else:
-                silence_run = 0
-            enough = len(audio_chunks) >= min_chunks
-            if enough and (silence_run >= silence_needed or len(audio_chunks) >= int(6.0 * SAMPLE_RATE / CHUNK)):
-                recording = False
-                audio = np.concatenate(audio_chunks).astype(np.float32)
-                if audio.size < SAMPLE_RATE * 1.5:
-                    print("[edge] audio terlalu pendek, diabaikan.")
-                    if args.once:
-                        done = True
-                    continue
-
-                # voice lock (embedding pada audio yang sudah dipangkas heningnya)
-                vec = _embed(extractor, audio)
-                v_score = _cosine(vec, profile)
-                print(f"[voice-lock] skor {v_score:.3f}")
-                if v_score < VOICE_LOCK_THRESHOLD:
-                    print("[voice-lock] suara tidak cocok, diabaikan.")
-                    _chime(300, 0.2)
-                    if args.once:
-                        done = True
-                    continue
-
-                # STT
-                text = _transcribe(stt, audio)
-                if not text:
-                    print("[stt] tidak ada teks.")
-                    _chime(300, 0.2)
-                    if args.once:
-                        done = True
-                    continue
-                print(f"[stt] {text}")
-                ok, event_id = _post_text(text, v_score, args.dry_run)
-                if ok:
-                    _chime(880, 0.12, count=2)
-                    if not args.dry_run and event_id:
-                        reply = _poll_voice_reply(event_id)
-                        if reply:
-                            print(f"[reply] {reply}")
-                            tts_speak(reply)
-                else:
-                    _chime(300, 0.2)
-                if args.once:
-                    done = True
+    mode = "sekali jalan" if args.once else "siaga berkelanjutan"
+    print(f"[edge] mode: {mode} (Ctrl+C untuk berhenti).")
+    try:
+        _run_loop(args, wake, extractor, profile, stt)
+    except KeyboardInterrupt:
+        print("\n[edge] dihentikan dengan Ctrl+C. Mode siaga berhenti.")
+    except Exception as exc:
+        print(f"\n[edge] berhenti karena error: {exc}")
+        raise
+    if args.once:
+        print("[edge] --once selesai.")
 
 
 if __name__ == "__main__":
