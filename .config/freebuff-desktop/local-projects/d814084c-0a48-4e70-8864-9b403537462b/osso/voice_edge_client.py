@@ -153,13 +153,14 @@ def _embed(extractor, audio: np.ndarray) -> np.ndarray:
 def _transcribe(model, audio: np.ndarray) -> str:
     """Transkripsi dengan VAD; kalau kosong coba lagi tanpa VAD."""
     def _run(vad: bool) -> str:
+        # Tanpa language="id": Ebo kadang mencampur Indonesia dan Inggris
+        # (misal "check CCTV"), deteksi bahasa otomatis lebih aman.
         segments, _ = model.transcribe(
             audio,
-            language="id",
             beam_size=1,
             vad_filter=vad,
             condition_on_previous_text=False,
-            initial_prompt="Perintah bahasa Indonesia untuk Osso.",
+            initial_prompt="Perintah suara untuk Osso: cek status CCTV, status kamera, laporan hari ini, istirahat dulu.",
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
