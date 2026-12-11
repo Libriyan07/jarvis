@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import threading
 import time
 import urllib.request
 
@@ -81,7 +82,34 @@ def _transcribe(model, audio: np.ndarray) -> str:
     return " ".join(s.text.strip() for s in segments).strip()
 
 
-def _post_text(text: str, score: float, dry_run: bool) -> None:
+def _chime(freq: float, dur: float, count: int = 1) -> None:
+    """Non-blocking tone generator using numpy + sounddevice."""
+    try:
+        t = np.linspace(0, dur, int(SAMPLE_RATE * dur), endpoint=False)
+        wave = 0.3 * np.sin(2 * np.pi * freq * t)
+        # fade to avoid clicks
+        fade = int(0.01 * SAMPLE_RATE)
+        if fade > 0 and wave.size > 2 * fade:
+            wave[:fade] *= np.linspace(0, 1, fade)
+            wave[-fade:] *= np.linspace(1, 0, fade)
+        sd.play(wave.astype(np.float32), SAMPLE_RATE, blocking=False)
+        if count > 1:
+            # schedule second tone shortly after
+            def _second():
+                time.sleep(dur + 0.05)
+                t2 = np.linspace(0, dur, int(SAMPLE_RATE * dur), endpoint=False)
+                w2 = 0.3 * np.sin(2 * np.pi * (freq * 1.25) * t2)
+                if fade > 0 and w2.size > 2 * fade:
+                    w2[:fade] *= np.linspace(0, 1, fade)
+                    w2[-fade:] *= np.linspace(1, 0, fade)
+                sd.play(w2.astype(np.float32), SAMPLE_RATE, blocking=False)
+
+            threading.Thread(target=_second, daemon=True).start()
+    except Exception:
+        pass
+
+
+def _post_text(text: str, score: float, dry_run: bool) -> bool:
     payload = {
         "event": "voice_command",
         "source": "laptop-hype-edge",
@@ -92,7 +120,7 @@ def _post_text(text: str, score: float, dry_run: bool) -> None:
     }
     if dry_run:
         print(f"[dry-run] payload: {json.dumps(payload, ensure_ascii=False)}")
-        return
+        return True
     token = os.getenv("CORTEX_INGEST_TOKEN", "")
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -106,9 +134,12 @@ def _post_text(text: str, score: float, dry_run: bool) -> None:
     )
     try:
         with urllib.request.urlopen(req, timeout=3) as resp:
-            print(f"[ingest] {resp.status} {resp.read().decode('utf-8', errors='replace')}")
+            body = resp.read().decode('utf-8', errors='replace')
+            print(f"[ingest] {resp.status} {body}")
+            return resp.status == 200
     except Exception as exc:
         print(f"[ingest] gagal: {exc}")
+        return False
 
 
 def main() -> None:
@@ -162,6 +193,7 @@ def main() -> None:
                 score = max(scores.values()) if scores else 0.0
                 if score >= 0.5:
                     print(f"[wake] terdeteksi (skor {score:.2f})")
+                    _chime(880, 0.12)
                     wake.reset()
                     recording = True
                     audio_chunks = []
@@ -191,6 +223,7 @@ def main() -> None:
                 print(f"[voice-lock] skor {v_score:.3f}")
                 if v_score < VOICE_LOCK_THRESHOLD:
                     print("[voice-lock] suara tidak cocok, diabaikan.")
+                    _chime(300, 0.2)
                     if args.once:
                         done = True
                     continue
@@ -199,11 +232,16 @@ def main() -> None:
                 text = _transcribe(stt, audio)
                 if not text:
                     print("[stt] tidak ada teks.")
+                    _chime(300, 0.2)
                     if args.once:
                         done = True
                     continue
                 print(f"[stt] {text}")
-                _post_text(text, v_score, args.dry_run)
+                ok = _post_text(text, v_score, args.dry_run)
+                if ok:
+                    _chime(880, 0.12, count=2)
+                else:
+                    _chime(300, 0.2)
                 if args.once:
                     done = True
 
