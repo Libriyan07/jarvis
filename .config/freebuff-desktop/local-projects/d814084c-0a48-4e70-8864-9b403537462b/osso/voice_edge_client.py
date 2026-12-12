@@ -59,7 +59,7 @@ MAX_CMD_SECONDS = 8.0
 SPEECH_LEVEL = 0.015
 SILENCE_LEVEL = 0.01
 # Polling balasan: Mini PC butuh ~2-3 detik untuk AI.
-POLL_TOTAL = 45.0
+POLL_TOTAL = 15.0
 POLL_REQUEST_TIMEOUT = 8.0
 POLL_INTERVAL = 0.3
 NO_REPLY_TEXT = "Maaf Ebo, balasan dari server belum siap. Coba lagi sebentar."

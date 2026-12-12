@@ -1,190 +1,170 @@
 import os
 import sys
-import gc
-import tempfile
-import ctypes
-import webbrowser
-import pyautogui
-import psutil
-import sounddevice as sd
-import soundfile as sf
+import threading
+import time
+from datetime import datetime
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
 import speech_recognition as sr
-from gtts import gTTS
-import pygame
-import ollama
+import pyttsx3
+from groq import Groq
+
+# ==========================================
+# 1. INISIALISASI GROQ CLIENT & TTS
+# ==========================================
+# API key diambil dari environment variable (GROQ_API_KEY), bukan hardcode.
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+
+client = None
+if GROQ_API_KEY:
+    try:
+        client = Groq(api_key=GROQ_API_KEY, timeout=20, max_retries=1)
+        print("Groq API Key berhasil dimuat.")
+    except Exception as e:
+        print(f"Gagal inisialisasi Groq Client: {e}")
+else:
+    print("WARNING: GROQ_API_KEY belum diisi di environment variable!")
+
+# Inisialisasi Suara (TTS)
+engine = pyttsx3.init()
+engine.setProperty('rate', 170)
+voices = engine.getProperty('voices')
+for voice in voices:
+    if "indonesia" in voice.name.lower() or "zira" in voice.name.lower():
+        engine.setProperty('voice', voice.id)
+        break
+
+TTS_TIMEOUT = 15.0
 
 def speak(text):
-    """Fungsi pembaca suara gTTS Bahasa Indonesia (Super Natural & Manusiawi)."""
-    print(f"\n🤖 JARVIS: {text}")
-    try:
-        tts = gTTS(text=text, lang='id')
-        temp_audio = tempfile.NamedTemporaryFile(delete=False, suffix='.mp3')
-        tts.save(temp_audio.name)
-        temp_audio.close()
-        
-        pygame.mixer.init()
-        pygame.mixer.music.load(temp_audio.name)
-        pygame.mixer.music.play()
-        while pygame.mixer.music.get_busy():
-            pygame.time.Clock().tick(10)
-        
-        pygame.mixer.quit()
-        os.remove(temp_audio.name)
-    except Exception as e:
-        print(f"⚠️ Error Audio gTTS: {e}")
-
-def ask_ai_brain(prompt):
-    """Otak AI Ollama Local Offline."""
-    system_instruction = (
-        "Kamu adalah JARVIS, asisten AI pribadi yang sopan, cerdas, dan responsif. "
-        "Jawab pertanyaan pengguna dalam Bahasa Indonesia yang singkat, padat, dan jelas "
-        "(maksimal 2-3 kalimat) agar nyaman didengar saat dibacakan suara TTS."
-    )
-    
-    try:
-        response = ollama.chat(
-            model='llama3.2:1b',
-            messages=[
-                {'role': 'system', 'content': system_instruction},
-                {'role': 'user', 'content': prompt}
-            ]
-        )
-        return response['message']['content'].strip()
-    except Exception as e:
-        print(f"Error Ollama Local: {e}")
-        return "Maaf Boss, layanan Ollama lokal belum aktif."
-
-def clean_system_memory():
-    speak("Memulai pembersihan dan optimasi memori sistem...")
-    ram_before = psutil.virtual_memory().available / (1024**3)
-    gc.collect()
-    
-    for proc in psutil.process_iter(['pid', 'name']):
+    print(f"JARVIS: {text}")
+    def _run():
         try:
-            handle = ctypes.windll.kernel32.OpenProcess(0x1F0FFF, False, proc.info['pid'])
-            if handle:
-                ctypes.windll.psapi.EmptyWorkingSet(handle)
-                ctypes.windll.kernel32.CloseHandle(handle)
-        except Exception:
-            continue
+            engine.say(text)
+            engine.runAndWait()
+        except Exception as e:
+            print(f"Error TTS: {e}")
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout=TTS_TIMEOUT)
+    if t.is_alive():
+        print("TTS timeout, fallback: cetak teks saja.")
 
-    ram_after = psutil.virtual_memory().available / (1024**3)
-    freed = round(ram_after - ram_before, 2)
-    current_free = round(ram_after, 1)
-    
-    if freed > 0.05:
-        speak(f"Optimasi selesai, Boss. Berhasil membebaskan {freed} Gigabyte RAM. Sisa RAM tersedia sekarang {current_free} Gigabyte.")
-    else:
-        speak(f"Sistem telah dioptimalkan maksimal, Boss. Sisa RAM tersedia saat ini {current_free} Gigabyte.")
+# ==========================================
+# 2. FUNGSI PERINTAH LOKAL WINDOWS
+# ==========================================
+def take_screenshot():
+    if not os.path.exists('screenshots'):
+        os.makedirs('screenshots')
+    filename = datetime.now().strftime("screenshots/screenshot_%Y%m%d_%H%M%S.png")
+    import pyautogui
+    pyautogui.screenshot(filename)
+    return f"Screenshot berhasil disimpan di {filename}"
 
-def get_top_ram_users(limit=3):
-    processes = []
-    for proc in psutil.process_iter(['name', 'memory_info']):
-        try:
-            mem = proc.info['memory_info'].rss / (1024**2)
-            processes.append((proc.info['name'], mem))
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    
-    summary = {}
-    for name, mem in processes:
-        summary[name] = summary.get(name, 0) + mem
-        
-    sorted_procs = sorted(summary.items(), key=lambda x: x[1], reverse=True)[:limit]
-    respon = "Aplikasi dengan pemakaian RAM terbesar saat ini adalah: "
-    items = [f"{name} sekitar {round(mem/1024, 1)} Gigabyte" for name, mem in sorted_procs]
-    respon += ", ".join(items)
-    speak(respon)
+def process_local_command(command):
+    cmd = command.lower()
 
-def record_audio(duration=4, fs=16000):
-    print("\n[🎙️ Mendengarkan... Bicara sekarang]")
-    recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype='int16')
-    sd.wait()
-    
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.wav')
-    sf.write(temp_file.name, recording, fs)
-    return temp_file.name
-
-def parse_and_execute(command):
-    command_lower = command.lower()
-    print(f"🎯 Command diproses: '{command_lower}'")
-
-    # --- KONTROL RAM LAPTOP ---
-    if any(k in command_lower for k in ["bersihkan", "optimasi", "optimalkan", "ringankan", "clean"]) and "ram" in command_lower:
-        clean_system_memory()
-
-    elif "pemakan ram" in command_lower or "ram terbesar" in command_lower or "aplikasi berat" in command_lower:
-        get_top_ram_users()
-
-    elif "cek ram" in command_lower or "sisa ram" in command_lower or "info ram" in command_lower:
-        ram = psutil.virtual_memory()
-        available_gb = round(ram.available / (1024**3), 1)
-        speak(f"Sisa RAM saat ini adalah {available_gb} Gigabyte dari total {round(ram.total / (1024**3), 1)} Gigabyte.")
-
-    # --- KONTROL APLIKASI & WEB ---
-    elif "buka youtube" in command_lower or "youtube" in command_lower:
-        speak("Membuka YouTube.")
-        webbrowser.open("https://www.youtube.com")
-
-    elif "buka whatsapp" in command_lower or "buka wa" in command_lower:
-        speak("Membuka WhatsApp Web.")
-        webbrowser.open("https://web.whatsapp.com")
-
-    elif "buka chrome" in command_lower or "buka browser" in command_lower:
-        speak("Membuka Google Chrome.")
+    if "screenshot" in cmd or "tangkap layar" in cmd:
+        import pyautogui
+        return take_screenshot()
+    elif "buka chrome" in cmd:
         os.system("start chrome")
-
-    elif "buka code" in command_lower or "buka vs code" in command_lower:
-        speak("Membuka Visual Studio Code.")
-        os.system("code")
-
-    # --- KONTROL BROWSER / TAB ---
-    elif "buka tab baru" in command_lower or "tab baru" in command_lower:
-        speak("Membuka tab baru.")
-        pyautogui.hotkey("ctrl", "t")
-
-    elif "tutup tab" in command_lower:
-        speak("Menutup tab.")
-        pyautogui.hotkey("ctrl", "w")
-
-    # --- KONTROL KELUAR ---
-    elif "matikan jarvis" in command_lower or "keluar" in command_lower:
-        speak("JARVIS offline. Sampai jumpa Boss.")
+        return "Membuka Google Chrome."
+    elif "buka notepad" in cmd:
+        os.system("start notepad")
+        return "Membuka Notepad."
+    elif "keluar" in cmd or "exit" in cmd or "stop" in cmd:
+        speak("Sistem JARVIS dihentikan. Sampai jumpa Boss!")
         sys.exit()
 
-    # --- OTOT AI OLLAMA ---
-    else:
-        print("🧠 Memproses dengan Ollama AI...")
-        ai_response = ask_ai_brain(command)
-        speak(ai_response)
+    return None
 
-def main():
-    recognizer = sr.Recognizer()
-    speak("JARVIS Suara Natural Online. Silakan bicara perintah Anda...")
+# ==========================================
+# 3. KECERDASAN GROQ AI
+# ==========================================
+def ask_groq(prompt_text):
+    if not client:
+        return "Maaf Boss, GROQ_API_KEY belum terpasang dengan benar."
 
-    while True:
+    system_instruction = (
+        "Kamu adalah JARVIS, asisten AI pintar yang responsif, cerdas, "
+        "dan membantu Boss (Libriyan). Jawablah dalam bahasa Indonesia dengan singkat, "
+        "jelas, padat, dan seperti teman bicaranya."
+    )
+
+    # Model aktif Groq yang valid (Groq SDK 1.7.0)
+    models_to_try = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "gemma2-9b-it",
+    ]
+
+    for model_name in models_to_try:
         try:
-            wav_path = record_audio(duration=4)
-            
-            with sr.AudioFile(wav_path) as source:
-                audio_data = recognizer.record(source)
-                try:
-                    text = recognizer.recognize_google(audio_data, language="id-ID")
-                    print(f"👤 Boss: {text}")
-                    parse_and_execute(text)
-                except sr.UnknownValueError:
-                    pass
-                except sr.RequestError:
-                    print("⚠️ Butuh koneksi internet dasar untuk modul Speech-to-Text.")
-                
-            if os.path.exists(wav_path):
-                os.remove(wav_path)
-
-        except KeyboardInterrupt:
-            speak("JARVIS dihentikan manual.")
-            break
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": prompt_text}
+                ],
+                timeout=20,
+            )
+            return response.choices[0].message.content
         except Exception as e:
-            print(f"Error: {e}")
+            print(f"Model Groq {model_name} gagal: {e}")
+            continue
+
+    return "Maaf Boss, semua model Groq Cloud sedang tidak merespons."
+
+# ==========================================
+# 4. ALUR UTAMA (MAIN LOOP)
+# ==========================================
+def listen_microphone():
+    recognizer = sr.Recognizer()
+    try:
+        with sr.Microphone() as source:
+            print("\n[Mendengarkan... Bicara sekarang]")
+            recognizer.adjust_for_ambient_noise(source, duration=0.5)
+            try:
+                audio = recognizer.listen(source, timeout=5, phrase_time_limit=8)
+                text = recognizer.recognize_google(audio, language="id-ID")
+                print(f"Boss: {text}")
+                return text
+            except sr.WaitTimeoutError:
+                return ""
+            except sr.UnknownValueError:
+                return ""
+            except Exception as e:
+                print(f"Error mic: {e}")
+                return ""
+    except Exception as e:
+        print(f"Mic tidak tersedia: {e}")
+        time.sleep(1)
+        return ""
 
 if __name__ == "__main__":
-    main()
+    speak("Sistem JARVIS Groq Ultra-Fast siap digunakan, Boss.")
+
+    try:
+        while True:
+            command = listen_microphone()
+
+            if not command:
+                time.sleep(0.2)
+                continue
+
+            local_response = process_local_command(command)
+            if local_response:
+                speak(local_response)
+            else:
+                print("Memproses dengan Groq AI...")
+                ai_response = ask_groq(command)
+                speak(ai_response)
+    except KeyboardInterrupt:
+        speak("Sistem JARVIS dihentikan. Sampai jumpa Boss!")
+        sys.exit(0)
